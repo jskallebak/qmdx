@@ -66,8 +66,9 @@ func main() {
 	var withTimings bool
 
 	root := &cobra.Command{
-		Use:   "qmdx",
-		Short: "Robust QMD query wrapper",
+		Use:     "qmdx",
+		Short:   "Robust QMD query wrapper",
+		Version: "0.1.0",
 	}
 
 	searchCmd := &cobra.Command{
