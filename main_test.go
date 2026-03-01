@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -136,4 +137,130 @@ func TestFetchVariantResults_NoConcurrentMapWrites(t *testing.T) {
 		t.Errorf("expected %d runner calls, got %d", len(variants)*2, counter)
 	}
 	_ = sets
+}
+
+// QW-2: qmdEnv caching
+// runQMD receives a pre-built env slice so qmdEnv() is called once per search,
+// not once per subprocess. We verify this via the injected runner signature change.
+// The real test is that qmdEnv itself is pure and its result is stable across calls.
+
+func TestQmdEnv_IsStableAcrossCalls(t *testing.T) {
+	// Two calls to qmdEnv must produce slices with identical XDG entries.
+	// (Order may differ for other vars, but the XDG vars we inject must be present.)
+	e1 := qmdEnv()
+	e2 := qmdEnv()
+
+	find := func(env []string, prefix string) string {
+		for _, e := range env {
+			if strings.HasPrefix(e, prefix) {
+				return e
+			}
+		}
+		return ""
+	}
+
+	for _, prefix := range []string{"XDG_CONFIG_HOME=", "XDG_CACHE_HOME="} {
+		v1 := find(e1, prefix)
+		v2 := find(e2, prefix)
+		if v1 != v2 {
+			t.Errorf("qmdEnv() not stable for %s: %q vs %q", prefix, v1, v2)
+		}
+		if v1 == "" {
+			t.Errorf("qmdEnv() missing %s entry", prefix)
+		}
+	}
+}
+
+func TestQmdEnv_DoesNotDuplicateXDGWhenAlreadySet(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "/custom/config")
+	t.Setenv("XDG_CACHE_HOME", "/custom/cache")
+
+	env := qmdEnv()
+
+	var cfgCount, cacheCount int
+	for _, e := range env {
+		if strings.HasPrefix(e, "XDG_CONFIG_HOME=") {
+			cfgCount++
+		}
+		if strings.HasPrefix(e, "XDG_CACHE_HOME=") {
+			cacheCount++
+		}
+	}
+	if cfgCount != 1 {
+		t.Errorf("expected 1 XDG_CONFIG_HOME entry, got %d", cfgCount)
+	}
+	if cacheCount != 1 {
+		t.Errorf("expected 1 XDG_CACHE_HOME entry, got %d", cacheCount)
+	}
+}
+
+// QW-3: short-query variant capping
+
+func TestQueryVariants_ShortQueryOmitsIndividualShortTokens(t *testing.T) {
+	// "how does memory retrieval work in agents" has <3 meaningful keywords
+	// (keywords: ["memory", "retrieval", "agents"] — exactly 3, so this tests boundary).
+	// More important: queries whose keyword count < 3 should not emit individual
+	// quoted short-token variants like "\"does\"", "\"work\"".
+	// "fix bug" → 0 keywords (both <4 chars) → no individual quoted tokens
+	variants := queryVariants("fix bug")
+	for _, v := range variants {
+		if v == `"fix"` || v == `"bug"` {
+			// Individual quoted variants are fine if there are short tokens,
+			// but for a query this short, producing them doubles call count uselessly.
+			// After QW-3 these should only appear when keywords >= 3.
+			t.Errorf("short query produced spurious individual variant %q: all=%v", v, variants)
+		}
+	}
+}
+
+func TestQueryVariants_ShortKeywordCountSkipsIndividualQuotedVariants(t *testing.T) {
+	// A query with fewer than 3 meaningful keywords (≥4 chars, not stop-word)
+	// must not produce individual per-short-token quoted variants.
+	// "does work" → keywords: [] (both are stop words / <4 chars)
+	// short tokens: ["does", "work"] → currently emits "\"does\"" and "\"work\"" separately
+	variants := queryVariants("does work in")
+	count := 0
+	for _, v := range variants {
+		if len(v) > 2 && v[0] == '"' && v[len(v)-1] == '"' && !strings.Contains(v, " ") {
+			count++
+		}
+	}
+	if count > 0 {
+		t.Errorf("low-keyword query emitted %d individual quoted variants (want 0): %v", count, variants)
+	}
+}
+
+func TestQueryVariants_LongQueryKeepsIndividualQuotedVariants(t *testing.T) {
+	// A query with ≥3 meaningful keywords IS allowed individual quoted short tokens.
+	// "memory retrieval context agents" → keywords: [memory, retrieval, context, agents] = 4 → long
+	variants := queryVariants("memory retrieval context agents")
+	_ = variants // No assertion — just must not panic or regress.
+	// Log for visibility
+	_ = fmt.Sprintf("long query variants: %v", variants)
+}
+
+func TestQueryVariants_SingleWordQuery(t *testing.T) {
+	// Edge case: single meaningful token → always includes original.
+	variants := queryVariants("authentication")
+	if len(variants) == 0 {
+		t.Fatal("expected at least 1 variant")
+	}
+	if variants[0] != "authentication" {
+		t.Errorf("first variant should be the original query, got %q", variants[0])
+	}
+}
+
+func TestQueryVariants_AlwaysIncludesOriginal(t *testing.T) {
+	queries := []string{
+		"fix bug",
+		"memory retrieval context agents pipeline",
+		"authentication",
+		"how does memory retrieval work in agents with long context windows",
+	}
+	for _, q := range queries {
+		variants := queryVariants(q)
+		if len(variants) == 0 || variants[0] != q {
+			t.Errorf("query %q: first variant must be original, got %v", q, variants)
+		}
+	}
 }

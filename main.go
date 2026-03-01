@@ -82,8 +82,9 @@ func main() {
 
 			startAll := time.Now()
 			variants := queryVariants(query)
+			env := qmdEnv() // QW-2: compute once, reuse across all parallel calls
 			runner := func(mode, variant, col string) []QmdResult {
-				return runQMD(qmdBin, mode, variant, col)
+				return runQMD(qmdBin, mode, variant, col, env)
 			}
 			var sets []ResultSet
 			var timings []Timing
@@ -174,10 +175,14 @@ func extractShortTokens(text string, limit int) []string {
 func queryVariants(query string) []string {
 	variants := []string{query}
 
-	if kws := extractKeywords(query, 8); len(kws) > 0 {
+	kws := extractKeywords(query, 8)
+	if len(kws) > 0 {
 		variants = append(variants, strings.Join(kws, " "))
 	}
 
+	// QW-3: only emit short-token variants for queries rich enough to benefit.
+	// Queries with <3 meaningful keywords get the quoted-all variant but not
+	// individual per-token variants, halving subprocess calls for short inputs.
 	shorts := extractShortTokens(query, 12)
 	if len(shorts) > 0 {
 		quoted := make([]string, 0, len(shorts))
@@ -185,20 +190,22 @@ func queryVariants(query string) []string {
 			quoted = append(quoted, fmt.Sprintf("\"%s\"", s))
 		}
 		variants = append(variants, strings.Join(quoted, " "))
-		for i, s := range shorts {
-			if i >= 6 {
-				break
+		if len(kws) >= 3 {
+			for i, s := range shorts {
+				if i >= 6 {
+					break
+				}
+				variants = append(variants, fmt.Sprintf("\"%s\"", s))
 			}
-			variants = append(variants, fmt.Sprintf("\"%s\"", s))
 		}
 	}
 
 	return dedupe(variants)
 }
 
-func runQMD(qmdBin, mode, query, collection string) []QmdResult {
+func runQMD(qmdBin, mode, query, collection string, env []string) []QmdResult {
 	cmd := exec.Command(qmdBin, mode, query, "-c", collection, "--json")
-	cmd.Env = qmdEnv()
+	cmd.Env = env
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = new(bytes.Buffer)
